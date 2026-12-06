@@ -6,7 +6,7 @@ mod error;
 
 use anyhow::Context;
 use hyper::service::{make_service_fn, service_fn};
-use hyper::{Body, Response, Server, StatusCode};
+use hyper::{Body, Response, Server};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing::{error, info, Level};
@@ -74,11 +74,14 @@ async fn main() -> anyhow::Result<()> {
                     match h.forward(req, client_addr).await {
                         Ok(res) => Ok::<_, anyhow::Error>(res),
                         Err(e) => {
+                            // Il dettaglio resta nei log: al client solo lo status, per non esporre interni.
                             error!("Proxy Error: {:?}", e);
-                            Ok(Response::builder()
-                                .status(StatusCode::BAD_GATEWAY)
-                                .body(Body::from(format!("Gateway Error: {}", e)))
-                                .unwrap())
+                            let status = e.status();
+                            let mut res = Response::new(Body::from(
+                                status.canonical_reason().unwrap_or("Gateway Error"),
+                            ));
+                            *res.status_mut() = status;
+                            Ok(res)
                         }
                     }
                 }
@@ -86,7 +89,11 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let server = Server::bind(&addr).serve(make_svc);
+    // Timeout sulla lettura degli header: protegge da slowloris (connessioni tenute aperte a vuoto).
+    let server = Server::try_bind(&addr)
+        .with_context(|| format!("Impossibile ascoltare su {addr}"))?
+        .http1_header_read_timeout(std::time::Duration::from_secs(10))
+        .serve(make_svc);
     
     let graceful = server.with_graceful_shutdown(async {
         tokio::signal::ctrl_c()

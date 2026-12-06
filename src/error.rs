@@ -17,3 +17,14 @@ pub enum AetherError {
     #[error("Configuration error: {0}")]
     Config(String),
 }
+
+impl AetherError {
+    pub fn status(&self) -> hyper::StatusCode {
+        use hyper::StatusCode;
+        match self {
+            Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::Network(_) => StatusCode::BAD_GATEWAY,
+            Self::WasmRuntime(_) | Self::PluginFailure | Self::Config(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}

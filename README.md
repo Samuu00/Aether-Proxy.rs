@@ -2,19 +2,20 @@
 
 Aether Proxy è un API Gateway (Reverse Proxy) ad alte prestazioni ed estremamente customizzabile, scritto in **Rust**. Sfrutta un'architettura **completamente asincrona** governata dall'ecosistema `tokio` e `hyper`, ed estende le sue capacità di routing nativo introducendo un sofisticato ambiente di esecuzione per plugin scritto in **WebAssembly (WASM)**.
 
-Questo permette agli sviluppatori di intercettare velocemente il traffico e manipolare intestazioni o payload caricando script isolati pre-compilati senza dover riavviare o ricompilare il blocco proxy nativo.
+Questo permette agli sviluppatori di intercettare il traffico e manipolarlo caricando plugin isolati pre-compilati senza dover ricompilare il proxy nativo (il plugin viene caricato all'avvio: per cambiarlo serve un riavvio).
 
 ## ✨ Funzionalità Chiave
 
 - ⚡ **Architettura Asincrona & Non-Bloccante**: Costruito sopra `tokio`, non teme il traffico parallelo massivo.
 - 🧩 **Motore WebAssembly Integrato**: Esecuzione dei plugin a velocità quasi nativa grazie al runtime `Wasmtime`, ottimizzato tramite `PoolingAllocationStrategy` per ridurre virtualmente a 0 l'overhead dei cold-start per ogni richiesta.
-- 📡 **Proxy L7 Trasparente (RFC 7239)**: Inietta nativamente e popola dinamicamente gli header del traffico inoltrato (`X-Forwarded-For`, `X-Real-IP`, ecc.).
+- 📡 **Proxy L7 Trasparente**: Inietta gli header `X-Forwarded-For`, `X-Real-IP` e `X-Forwarded-Proto` (sovrascrivendo quelli inviati dal client, per evitare spoofing) e rimuove gli header hop-by-hop (RFC 9110 §7.6.1) in entrambe le direzioni.
+- 🔒 **Sandbox con limiti**: ogni esecuzione del plugin ha un budget di istruzioni (fuel) e memoria limitata dal pooling allocator; un plugin in loop o malevolo produce un errore 500, non blocca il proxy.
 - 🛡️ **Graceful Shutdown**: Gestione corretta dei segnali `ctrl-c` ed espulsione pacifica delle sessioni attive HTTP prima che il socket venga chiuso.
 - 📊 **Log per Sistemi Cloud**: Esporta su console nativamente tracce strutturate (`JSON`) adatte alla delivery su framework come Datadog, ELK o fluentd, sfruttando lo standard `tracing`.
 
 ## 🏗️ Architettura
 
-Il reverse proxy agisce esaminando le chiamate HTTP sul listener associato. Prima che il traffico raggiunga il target finale originario, la Request passa da un handler intermedio: il demone isola momentaneamente il worker dal nodo Wasm in `spawn_blocking`, inietta nei byte di input una snapshot della memoria della Request e il plugin WASM applica in-place le alterazioni logiche prima di consentire formalmente l'inoltro di rete verso la destinazione configurata.
+Il reverse proxy agisce esaminando le chiamate HTTP sul listener associato. Prima che il traffico raggiunga il target finale originario, la Request passa da un handler intermedio: il plugin WASM viene eseguito in `spawn_blocking`, riceve i byte dello `User-Agent` della richiesta, li trasforma in-place e il risultato viene inoltrato al backend nell'header `X-Wasm-Processed`.
 
 ---
 
@@ -70,6 +71,20 @@ A questo punto il proxy sarà up & running sulla porta impostata, reindirizzando
 ---
 
 ## 🧠 Scrivere un Plugin per Wasmtime
-Affinché il plugin `.wasm` sia supportato fluidamente, l'ABI del progetto prevede l'esportazione verso l'host di due funzioni per la gestione della memoria ospitata (`alloc` e `dealloc`) e di una entry function chiamata `filter`.
+Affinché il plugin `.wasm` sia supportato, l'ABI del progetto prevede l'esportazione della memoria `memory`, di due funzioni per la gestione della memoria ospitata (`alloc(len) -> ptr` e `dealloc(ptr, len)`) e di una entry function `filter(ptr, len) -> new_len`, che trasforma il buffer in-place. `new_len` non può superare `len`.
+
+Un plugin di esempio (identità) si trova in `plugin/`:
+
+```bash
+cd plugin
+cargo build --release --target wasm32-unknown-unknown
+# -> plugin/target/wasm32-unknown-unknown/release/plugin.wasm
+```
+
+## 🧪 Test
+
+```bash
+cargo test
+```
 
 In futuro verranno implementate le specifiche complete WASI per estendere l'I/O tra file stream nativi e isolamento proxy!
