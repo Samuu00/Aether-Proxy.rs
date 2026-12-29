@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use hyper::{Request, Body};
+use hyper::Request;
+use crate::core::body::Body;
 use crate::error::AetherError; 
 
 #[async_trait]

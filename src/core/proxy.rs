@@ -1,15 +1,25 @@
-use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, HOST, USER_AGENT};
-use hyper::{Body, Client, Request, Response, Uri, client::HttpConnector};
+use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, HOST, UPGRADE, USER_AGENT};
+use hyper::{Method, Request, Response, StatusCode, Uri, Version};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::{connect::HttpConnector, Client};
+use hyper_util::rt::TokioExecutor;
+use http_body_util::BodyExt;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::time::Instant;
 use crate::wasm::runtime::WasmRuntime;
 use crate::config::AppConfig;
+use crate::core::body::{Body, IdleTimeoutBody, LastActivity};
 use crate::error::AetherError;
 use crate::middleware::Middleware;
 
+/// Attesa massima degli header di risposta, contata dall'ultimo byte di richiesta inviato.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pausa massima tra due frame di un body, in entrambe le direzioni.
+// ponytail: valore fisso, da spostare nel config se servono stream con pause più lunghe (es. SSE).
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const PLUGIN_HEADER: HeaderName = HeaderName::from_static("x-wasm-processed");
 
 /// Header hop-by-hop (RFC 9110 §7.6.1): valgono solo per la singola connessione
 /// e non devono essere inoltrati, altrimenti si aprono vettori di request smuggling.
@@ -34,31 +44,82 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     for name in HOP_BY_HOP {
         headers.remove(name);
     }
-    // ponytail: le richieste Upgrade (WebSocket) non sono supportate, l'header viene scartato.
-    headers.remove("upgrade");
+    headers.remove(UPGRADE);
 }
 
+/// Rimuove gli header che solo il proxy può impostare: un client potrebbe falsificarli.
+fn strip_proxy_owned(headers: &mut HeaderMap) {
+    let spoofable: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with("x-forwarded-"))
+        .cloned()
+        .collect();
+    for name in spoofable {
+        headers.remove(name);
+    }
+    headers.remove("forwarded");
+    headers.remove("x-real-ip");
+    headers.remove(PLUGIN_HEADER);
+}
+
+/// `..` (anche percent-encoded) permetterebbe di uscire dal path base di `target_url`.
+fn has_parent_segment(path: &str) -> bool {
+    path.to_ascii_lowercase()
+        .replace("%2e", ".")
+        .replace("%2f", "/")
+        .replace("%5c", "\\")
+        .split(['/', '\\'])
+        .any(|segment| segment == "..")
+}
+
+/// Rifiuta ciò che il proxy non può inoltrare in modo corretto.
+fn check_request(req: &Request<Body>) -> Result<(), AetherError> {
+    let reject = |status, reason| Err(AetherError::Rejected(status, reason));
+    let headers = req.headers();
+
+    if req.method() == Method::CONNECT {
+        return reject(StatusCode::METHOD_NOT_ALLOWED, "CONNECT non supportato da un reverse proxy");
+    }
+    // Senza questo controllo il WebSocket diventerebbe in silenzio una GET normale.
+    let websocket = headers.get_all(UPGRADE).iter()
+        .any(|v| v.as_bytes().to_ascii_lowercase().windows(9).any(|w| w == b"websocket"));
+    if websocket {
+        return reject(StatusCode::NOT_IMPLEMENTED, "WebSocket non supportato");
+    }
+    if has_parent_segment(req.uri().path()) {
+        return reject(StatusCode::BAD_REQUEST, "segmento '..' nel path");
+    }
+    Ok(())
+}
+
+
 pub struct ProxyHandler {
-    client: Client<HttpsConnector<HttpConnector>>,
+    client: Client<HttpsConnector<HttpConnector>, Body>,
     wasm_runtime: Arc<WasmRuntime>,
     target_base: String,
     middlewares: Vec<Arc<dyn Middleware>>,
+    upstream_timeout: Duration,
+    body_idle_timeout: Duration,
 }
 
 impl ProxyHandler {
-    pub fn new(runtime: Arc<WasmRuntime>, config: AppConfig) -> Self {
+    pub fn new(runtime: Arc<WasmRuntime>, config: AppConfig) -> anyhow::Result<Self> {
         let https = HttpsConnectorBuilder::new()
-            .with_native_roots()
+            // Verificatore del sistema operativo: su Windows le CA radice vengono scaricate su richiesta,
+            // leggere solo quelle già installate farebbe fallire certificati validi.
+            .with_provider_and_platform_verifier(rustls::crypto::aws_lc_rs::default_provider())?
             .https_or_http()
             .enable_http1()
             .build();
 
-        Self {
-            client: Client::builder().build(https),
+        Ok(Self {
+            client: Client::builder(TokioExecutor::new()).build(https),
             wasm_runtime: runtime,
             target_base: config.target_url.trim_end_matches('/').to_string(),
             middlewares: Vec::new(),
-        }
+            upstream_timeout: UPSTREAM_TIMEOUT,
+            body_idle_timeout: BODY_IDLE_TIMEOUT,
+        })
     }
 
     pub fn with_middleware(mut self, middleware: impl Middleware + 'static) -> Self {
@@ -67,6 +128,8 @@ impl ProxyHandler {
     }
 
     pub async fn forward(&self, mut req: Request<Body>, client_addr: SocketAddr) -> Result<Response<Body>, AetherError> {
+        check_request(&req)?;
+
         for mw in &self.middlewares {
             req = mw.handle(req).await?;
         }
@@ -74,9 +137,12 @@ impl ProxyHandler {
         // Prima si rimuovono gli hop-by-hop, poi si iniettano gli header del proxy.
         let headers = req.headers_mut();
         strip_hop_by_hop(headers);
-        headers.remove(HOST); // hyper lo reimposta dal nuovo URI
+        strip_proxy_owned(headers);
+        // hyper reimposta Host dal nuovo URI: quello originale resta in X-Forwarded-Host.
+        if let Some(host) = headers.remove(HOST) {
+            headers.insert("x-forwarded-host", host);
+        }
 
-        // X-Forwarded-*: sovrascriviamo eventuali valori del client (anti-spoofing, proxy di edge).
         let client_ip = HeaderValue::from_str(&client_addr.ip().to_string())
             .expect("un indirizzo IP è sempre un header valido");
         headers.insert("x-forwarded-for", client_ip.clone());
@@ -94,7 +160,7 @@ impl ProxyHandler {
             .map_err(|e| AetherError::WasmRuntime(format!("{e:#}")))?;
 
         match HeaderValue::from_bytes(&transformed) {
-            Ok(v) => { req.headers_mut().insert("x-wasm-processed", v); }
+            Ok(v) => { req.headers_mut().insert(PLUGIN_HEADER, v); }
             Err(_) => tracing::warn!("Output del plugin non valido come header, ignorato"),
         }
 
@@ -108,90 +174,250 @@ impl ProxyHandler {
             .parse::<Uri>()
             .map_err(|e| AetherError::Config(format!("URI di destinazione non valido: {e}")))?;
 
-        let mut response = tokio::time::timeout(UPSTREAM_TIMEOUT, self.client.request(req))
-            .await
-            .map_err(|_| AetherError::Timeout)??;
+        *req.version_mut() = Version::HTTP_11;
+
+        let activity: LastActivity = Arc::new(Mutex::new(Instant::now()));
+        let req = req.map(|body| IdleTimeoutBody::new(body, self.body_idle_timeout, Arc::clone(&activity)).boxed());
+
+        let mut pending = std::pin::pin!(self.client.request(req));
+        let mut response = loop {
+            // Un upload lungo sposta in avanti la scadenza finché continua a inviare dati.
+            let deadline = *activity.lock().unwrap() + self.upstream_timeout;
+            match tokio::time::timeout_at(deadline, &mut pending).await {
+                Ok(result) => break result?,
+                Err(_) if *activity.lock().unwrap() + self.upstream_timeout > Instant::now() => continue,
+                Err(_) => return Err(AetherError::Timeout),
+            }
+        };
 
         strip_hop_by_hop(response.headers_mut());
-        Ok(response)
+        Ok(response.map(|body| {
+            let body = body.map_err(Into::into).boxed();
+            IdleTimeoutBody::new(body, self.body_idle_timeout, activity).boxed()
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::body::full;
+    use crate::core::server::serve;
     use crate::wasm::runtime::tests::{runtime_from_wat, ECHO};
-    use hyper::service::{make_service_fn, service_fn};
-    use hyper::Server;
-    use std::convert::Infallible;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
-    /// Upstream che risponde con URI e header ricevuti, uno per riga.
+    const CLIENT: &str = "10.1.2.3:5555";
+
+    /// Upstream su socket grezzo: rimanda nel body ciò che ha ricevuto, byte per byte.
+    /// `/stall` si blocca a metà risposta, `/silent` non risponde mai.
     async fn spawn_upstream() -> SocketAddr {
-        let make = make_service_fn(|_| async {
-            Ok::<_, Infallible>(service_fn(|req: Request<Body>| async move {
-                let mut body = format!("method={}\nuri={}\n", req.method(), req.uri());
-                for (k, v) in req.headers() {
-                    body += &format!("{}={}\n", k, String::from_utf8_lossy(v.as_bytes()));
-                }
-                let received = hyper::body::to_bytes(req.into_body()).await.unwrap();
-                body += &format!("body={}\n", String::from_utf8_lossy(&received));
-                Ok::<_, Infallible>(Response::builder()
-                    .header("x-upstream", "1")
-                    .header("connection", "x-secret")
-                    .header("x-secret", "leak")
-                    .body(Body::from(body))
-                    .unwrap())
-            }))
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        got.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&got).into_owned();
+                        if n == 0 { return; }
+                        let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                        let len = head.lines()
+                            .find_map(|l| l.strip_prefix("content-length: "))
+                            .map_or(0, |v| v.parse::<usize>().unwrap());
+                        let done = if head.contains("transfer-encoding: chunked") { body.ends_with("0\r\n\r\n") } else { body.len() >= len };
+                        if done { break; }
+                    }
+                    let text = String::from_utf8_lossy(&got).into_owned();
+                    if text.starts_with("GET /stall") {
+                        sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nabc").await.unwrap();
+                        std::future::pending::<()>().await;
+                    }
+                    if text.starts_with("GET /silent") {
+                        std::future::pending::<()>().await;
+                    }
+                    let head = format!("HTTP/1.1 200 OK\r\nx-upstream: 1\r\nconnection: x-secret, close\r\nx-secret: leak\r\ncontent-length: {}\r\n\r\n", got.len());
+                    sock.write_all(head.as_bytes()).await.unwrap();
+                    sock.write_all(&got).await.unwrap();
+                });
+            }
         });
-        let server = Server::bind(&"127.0.0.1:0".parse().unwrap()).serve(make);
-        let addr = server.local_addr();
-        tokio::spawn(server);
         addr
+    }
+
+    fn handler(name: &str, plugin: &str, target_url: String) -> ProxyHandler {
+        let config = AppConfig { target_url, listen_addr: String::new() };
+        let mut handler = ProxyHandler::new(Arc::new(runtime_from_wat(name, plugin)), config).unwrap();
+        handler.upstream_timeout = Duration::from_millis(400);
+        handler.body_idle_timeout = Duration::from_millis(400);
+        handler
+    }
+
+    async fn text(res: Response<Body>) -> String {
+        String::from_utf8_lossy(&res.into_body().collect().await.unwrap().to_bytes()).into_owned()
+    }
+
+    /// Avvia il proxy completo e gli invia byte grezzi, fino alla chiusura della connessione.
+    async fn raw(name: &str, request: &str) -> String {
+        let upstream = spawn_upstream().await;
+        let handler = Arc::new(handler(name, ECHO, format!("http://{upstream}")));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, handler, std::future::pending()));
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        sock.write_all(request.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut out)).await
+            .expect("il proxy deve chiudere la connessione");
+        String::from_utf8_lossy(&out).into_owned()
     }
 
     #[tokio::test]
     async fn forwards_with_sanitized_headers() {
         let upstream = spawn_upstream().await;
-        let config = AppConfig { target_url: format!("http://{upstream}/"), listen_addr: String::new() };
-        let handler = ProxyHandler::new(Arc::new(runtime_from_wat("proxy", ECHO)), config);
+        let handler = handler("proxy", ECHO, format!("http://{upstream}/"));
 
         let req = Request::post("http://ignored.example/a/b?x=1&y=2")
+            .header("host", "api.example")
             .header("user-agent", HeaderValue::from_bytes("tester/1.0 caffè".as_bytes()).unwrap())
             .header("x-forwarded-for", "6.6.6.6")
+            .header("x-forwarded-port", "666")
+            .header("x-forwarded-host", "evil.example")
+            .header("forwarded", "for=6.6.6.6")
             .header("connection", "foo")
             .header("foo", "bar")
             .header("keep-alive", "timeout=5")
-            .body(Body::from("payload-123"))
+            .body(full("payload-123"))
             .unwrap();
-        let client: SocketAddr = "10.1.2.3:5555".parse().unwrap();
 
-        let res = handler.forward(req, client).await.unwrap();
+        let res = handler.forward(req, CLIENT.parse().unwrap()).await.unwrap();
         assert_eq!(res.headers()["x-upstream"], "1");
         assert!(res.headers().get("x-secret").is_none(), "header in Connection della risposta va rimosso");
         assert!(res.headers().get("connection").is_none());
 
-        let body = hyper::body::to_bytes(res.into_body()).await.unwrap();
-        let body = String::from_utf8_lossy(&body);
+        let body = text(res).await;
         let lines: Vec<&str> = body.lines().collect();
-        assert!(lines.contains(&"method=POST"), "{body}");
-        assert!(lines.contains(&"body=payload-123"), "{body}");
-        assert!(lines.contains(&"uri=/a/b?x=1&y=2"), "{body}");
-        assert!(lines.contains(&"x-forwarded-for=10.1.2.3"), "{body}");
-        assert!(lines.contains(&"x-real-ip=10.1.2.3"), "{body}");
-        assert!(lines.contains(&"x-forwarded-proto=http"), "{body}");
-        // Byte non-ASCII nello UA non devono far fallire la richiesta.
-        assert!(lines.contains(&"x-wasm-processed=tester/1.0 caffè"), "{body}");
-        assert!(lines.contains(&format!("host={upstream}").as_str()), "{body}");
-        assert!(!body.contains("foo=bar"), "header in Connection va rimosso: {body}");
-        assert!(!body.contains("keep-alive"), "{body}");
+        assert_eq!(lines[0], "POST /a/b?x=1&y=2 HTTP/1.1");
+        for expected in [
+            "payload-123",
+            "x-forwarded-for: 10.1.2.3",
+            "x-real-ip: 10.1.2.3",
+            "x-forwarded-proto: http",
+            "x-forwarded-host: api.example",
+            // Byte non-ASCII nello UA non devono far fallire la richiesta.
+            "x-wasm-processed: tester/1.0 caffè",
+            &format!("host: {upstream}"),
+        ] {
+            assert!(lines.contains(&expected), "manca {expected}: {body}");
+        }
+        for forbidden in ["6.6.6.6", "666", "evil.example", "foo: bar", "keep-alive"] {
+            assert!(!body.contains(forbidden), "{forbidden} non va inoltrato: {body}");
+        }
     }
 
     #[tokio::test]
     async fn plugin_failure_is_an_error() {
-        let config = AppConfig { target_url: "http://127.0.0.1:1".into(), listen_addr: String::new() };
-        let handler = ProxyHandler::new(Arc::new(runtime_from_wat("proxy_loop", "(loop br 0) i32.const 0")), config);
-        let req = Request::get("/").body(Body::empty()).unwrap();
-        let err = handler.forward(req, "127.0.0.1:1".parse().unwrap()).await.unwrap_err();
+        let handler = handler("proxy_loop", "(loop br 0) i32.const 0", "http://127.0.0.1:1".into());
+        let req = Request::get("/").body(full("")).unwrap();
+        let err = handler.forward(req, CLIENT.parse().unwrap()).await.unwrap_err();
         assert!(matches!(err, AetherError::WasmRuntime(_)));
+    }
+
+    #[tokio::test]
+    async fn client_cannot_spoof_plugin_header() {
+        let upstream = spawn_upstream().await;
+        // Il plugin produce un newline: output non valido come header.
+        let handler = handler("newline", "(i32.store8 (local.get $ptr) (i32.const 10)) local.get $len", format!("http://{upstream}"));
+        let req = Request::get("/").header("x-wasm-processed", "SPOOFED").body(full("")).unwrap();
+        let body = text(handler.forward(req, CLIENT.parse().unwrap()).await.unwrap()).await;
+        assert!(!body.contains("SPOOFED"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn unsupported_requests_are_rejected() {
+        let handler = handler("reject", ECHO, "http://127.0.0.1:1/base".into());
+        let get = |uri: &str| Request::get(uri);
+        let cases = [
+            (Request::builder().method("CONNECT").uri("evil.com:443"), 405),
+            (get("/ws").header("connection", "Upgrade").header("upgrade", "WebSocket"), 501),
+            (get("/../admin"), 400),
+            (get("/a/%2E%2e/admin"), 400),
+            (get("/..%2fadmin"), 400),
+        ];
+        for (req, status) in cases {
+            let err = handler.forward(req.body(full("")).unwrap(), CLIENT.parse().unwrap()).await.unwrap_err();
+            assert_eq!(err.status(), status, "{err}");
+        }
+        assert!(!has_parent_segment("/a..b/...//c"), "i path legittimi con punti restano validi");
+    }
+
+    #[tokio::test]
+    async fn ambiguous_length_never_truncates_the_body() {
+        let out = raw("clte", "POST /s HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n").await;
+        assert!(out.starts_with("HTTP/1.1 200") && out.contains("0123456789"), "{out}");
+        assert!(!out.contains("content-length: 4"), "RFC 9112 §6.1: vale solo Transfer-Encoding: {out}");
+    }
+
+    #[tokio::test]
+    async fn chunked_upload_is_forwarded() {
+        let out = raw("chunked", "POST /s HTTP/1.1\r\nHost: a\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n").await;
+        assert!(out.starts_with("HTTP/1.1 200") && out.contains("0123456789"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn cleartext_http2_is_refused() {
+        let out = raw("h2c", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await;
+        assert!(out.is_empty() || out.starts_with("HTTP/1.1 4"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn stalled_response_body_is_interrupted() {
+        let out = raw("stall", "GET /stall HTTP/1.1\r\nHost: a\r\n\r\n").await;
+        assert!(out.ends_with("abc"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn silent_upstream_times_out() {
+        let out = raw("silent", "GET /silent HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").await;
+        assert!(out.starts_with("HTTP/1.1 504"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn slow_but_active_upload_is_not_interrupted() {
+        let upstream = spawn_upstream().await;
+        let handler = Arc::new(handler("slow_upload", ECHO, format!("http://{upstream}")));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut sock = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        tokio::spawn(serve(listener, handler, std::future::pending()));
+        sock.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 8\r\n\r\n").await.unwrap();
+        // 800 ms in totale: il doppio del timeout, ma senza pause più lunghe di 100 ms.
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            sock.write_all(b"x").await.unwrap();
+        }
+        let mut out = String::new();
+        sock.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 200") && out.contains("xxxxxxxx"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_wait_forever_for_stuck_requests() {
+        let upstream = spawn_upstream().await;
+        let mut handler = handler("stuck", ECHO, format!("http://{upstream}"));
+        handler.upstream_timeout = Duration::from_secs(30);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut sock = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        sock.write_all(b"GET /silent HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+        let stop = tokio::time::sleep(Duration::from_millis(200));
+        tokio::time::timeout(Duration::from_secs(5), serve(listener, Arc::new(handler), stop)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_completes_when_idle() {
+        let handler = Arc::new(handler("shutdown", ECHO, "http://127.0.0.1:1".into()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), serve(listener, handler, async {})).await.unwrap();
     }
 }

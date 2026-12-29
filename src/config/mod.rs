@@ -11,7 +11,7 @@ pub struct AppConfig {
 impl AppConfig {
     pub fn load(path: &str) -> Result<Self> {
         let config_str = fs::read_to_string(path)?;
-        let config: AppConfig = serde_yaml::from_str(&config_str)?;
+        let config: AppConfig = serde_saphyr::from_str(&config_str)?;
         config.validate()?;
         Ok(config)
     }
@@ -35,6 +35,13 @@ mod tests {
 
     fn cfg(url: &str) -> AppConfig {
         AppConfig { target_url: url.into(), listen_addr: "127.0.0.1:0".into() }
+    }
+
+    #[test]
+    fn bundled_config_loads() {
+        let config = AppConfig::load(concat!(env!("CARGO_MANIFEST_DIR"), "/config.yaml")).unwrap();
+        assert_eq!(config.target_url, "https://httpbin.org");
+        assert_eq!(config.listen_addr, "127.0.0.1:8080");
     }
 
     #[test]

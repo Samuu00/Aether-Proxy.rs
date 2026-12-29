@@ -8,9 +8,11 @@ Questo permette agli sviluppatori di intercettare il traffico e manipolarlo cari
 
 - ⚡ **Architettura Asincrona & Non-Bloccante**: Costruito sopra `tokio`, non teme il traffico parallelo massivo.
 - 🧩 **Motore WebAssembly Integrato**: Esecuzione dei plugin a velocità quasi nativa grazie al runtime `Wasmtime`, ottimizzato tramite `PoolingAllocationStrategy` per ridurre virtualmente a 0 l'overhead dei cold-start per ogni richiesta.
-- 📡 **Proxy L7 Trasparente**: Inietta gli header `X-Forwarded-For`, `X-Real-IP` e `X-Forwarded-Proto` (sovrascrivendo quelli inviati dal client, per evitare spoofing) e rimuove gli header hop-by-hop (RFC 9110 §7.6.1) in entrambe le direzioni.
+- 📡 **Proxy L7 Trasparente**: Inietta gli header `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` e `X-Forwarded-Host` (scartando `Forwarded` e ogni `X-Forwarded-*` inviato dal client, per evitare spoofing) e rimuove gli header hop-by-hop (RFC 9110 §7.6.1) in entrambe le direzioni.
 - 🔒 **Sandbox con limiti**: ogni esecuzione del plugin ha un budget di istruzioni (fuel) e memoria limitata dal pooling allocator; un plugin in loop o malevolo produce un errore 500, non blocca il proxy.
-- 🛡️ **Graceful Shutdown**: Gestione corretta dei segnali `ctrl-c` ed espulsione pacifica delle sessioni attive HTTP prima che il socket venga chiuso.
+- 🚧 **Richieste non inoltrabili rifiutate**: segmenti `..` nel path (400), `CONNECT` (405), WebSocket (501, non supportato). Il listener accetta solo HTTP/1.1.
+- ⏱️ **Timeout ovunque**: 10 s per gli header in ingresso e le connessioni inattive, 30 s per la risposta del backend, 60 s di inattività sui body. I trasferimenti lunghi ma attivi non vengono interrotti.
+- 🛡️ **Graceful Shutdown**: con `ctrl-c` le richieste in corso hanno 10 s per terminare, poi le connessioni vengono chiuse.
 - 📊 **Log per Sistemi Cloud**: Esporta su console nativamente tracce strutturate (`JSON`) adatte alla delivery su framework come Datadog, ELK o fluentd, sfruttando lo standard `tracing`.
 
 ## 🏗️ Architettura
@@ -86,5 +88,7 @@ cargo build --release --target wasm32-unknown-unknown
 ```bash
 cargo test
 ```
+
+> **Windows + Git Bash**: se la build fallisce con `gcc.exe ... exit code: 1` senza altri messaggi, metti la toolchain MSYS2 prima nel PATH: `export PATH=/c/msys64/mingw64/bin:$PATH`.
 
 In futuro verranno implementate le specifiche complete WASI per estendere l'I/O tra file stream nativi e isolamento proxy!
