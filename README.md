@@ -56,12 +56,13 @@ listen_addr: "127.0.0.1:8080"     # Porta esposta all'utente
 ```
 
 ### 3. Esecuzione
-All'avvio dovrai specificare non solo la posizione del file di configurazione, ma anche il puntatore assoluto al demone plugin `.wasm` compilato pre-assegnato che il proxy incamerà.
-
-Avvia Aether Proxy definendo gli argomenti `config` e `wasm`:
+Avvia Aether Proxy indicando il file di configurazione (`--config`, predefinito `config.yaml`) e, se serve, un plugin `.wasm` compilato (`--wasm`, facoltativo). Senza plugin il proxy inoltra normalmente e l'header `X-Wasm-Processed` non viene aggiunto.
 
 ```bash
-# Esempio usando cargo
+# Senza plugin
+cargo run --release -- --config config.yaml
+
+# Con un plugin
 cargo run --release -- --config config.yaml --wasm path/to/plugin.wasm
 
 # Ovvero direttamente dal binary
