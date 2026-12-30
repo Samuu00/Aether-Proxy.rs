@@ -11,17 +11,16 @@ use tokio::time::Instant;
 use crate::wasm::runtime::WasmRuntime;
 use crate::config::AppConfig;
 use crate::core::body::{Body, IdleTimeoutBody, LastActivity};
+use crate::core::capture::Capture;
 use crate::error::AetherError;
 use crate::middleware::Middleware;
 
 /// Attesa massima degli header di risposta, contata dall'ultimo byte di richiesta inviato.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
-/// Pausa massima tra due frame di un body, in entrambe le direzioni.
-// ponytail: valore fisso, da spostare nel config se servono stream con pause più lunghe (es. SSE).
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const PLUGIN_HEADER: HeaderName = HeaderName::from_static("x-wasm-processed");
 
-/// Header hop-by-hop (RFC 9110 §7.6.1): valgono solo per la singola connessione
+/// Header hop-by-hop: valgono solo per la singola connessione
 /// e non devono essere inoltrati, altrimenti si aprono vettori di request smuggling.
 const HOP_BY_HOP: [&str; 8] = [
     "connection", "keep-alive", "proxy-connection", "proxy-authenticate",
@@ -29,8 +28,6 @@ const HOP_BY_HOP: [&str; 8] = [
 ];
 
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
-    // Anche gli header elencati in `Connection` sono hop-by-hop: es. `Connection: X-Forwarded-For`
-    // farebbe scartare al prossimo hop l'header che iniettiamo noi.
     let listed: Vec<HeaderName> = headers
         .get_all(CONNECTION)
         .iter()
@@ -95,15 +92,16 @@ fn check_request(req: &Request<Body>) -> Result<(), AetherError> {
 
 pub struct ProxyHandler {
     client: Client<HttpsConnector<HttpConnector>, Body>,
-    wasm_runtime: Arc<WasmRuntime>,
+    wasm_runtime: Option<Arc<WasmRuntime>>,
     target_base: String,
     middlewares: Vec<Arc<dyn Middleware>>,
+    pub(crate) capture: Option<Capture>,
     upstream_timeout: Duration,
     body_idle_timeout: Duration,
 }
 
 impl ProxyHandler {
-    pub fn new(runtime: Arc<WasmRuntime>, config: AppConfig) -> anyhow::Result<Self> {
+    pub fn new(runtime: Option<Arc<WasmRuntime>>, config: AppConfig) -> anyhow::Result<Self> {
         let https = HttpsConnectorBuilder::new()
             // Verificatore del sistema operativo: su Windows le CA radice vengono scaricate su richiesta,
             // leggere solo quelle già installate farebbe fallire certificati validi.
@@ -117,6 +115,7 @@ impl ProxyHandler {
             wasm_runtime: runtime,
             target_base: config.target_url.trim_end_matches('/').to_string(),
             middlewares: Vec::new(),
+            capture: None,
             upstream_timeout: UPSTREAM_TIMEOUT,
             body_idle_timeout: BODY_IDLE_TIMEOUT,
         })
@@ -124,6 +123,11 @@ impl ProxyHandler {
 
     pub fn with_middleware(mut self, middleware: impl Middleware + 'static) -> Self {
         self.middlewares.push(Arc::new(middleware));
+        self
+    }
+
+    pub fn with_capture(mut self, capture: Capture) -> Self {
+        self.capture = Some(capture);
         self
     }
 
@@ -149,19 +153,19 @@ impl ProxyHandler {
         headers.insert("x-real-ip", client_ip);
         headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
 
-        // Logica WASM: il lavoro CPU-bound gira fuori dal runtime async.
-        let ua_bytes = headers.get(USER_AGENT)
-            .map(|v| v.as_bytes().to_vec())
-            .unwrap_or_else(|| b"no-agent".to_vec());
-        let wasm_runtime = Arc::clone(&self.wasm_runtime);
-        let transformed = tokio::task::spawn_blocking(move || wasm_runtime.execute_plugin(&ua_bytes))
-            .await
-            .map_err(|_| AetherError::PluginFailure)?
-            .map_err(|e| AetherError::WasmRuntime(format!("{e:#}")))?;
+        if let Some(wasm_runtime) = self.wasm_runtime.clone() {
+            let ua_bytes = headers.get(USER_AGENT)
+                .map(|v| v.as_bytes().to_vec())
+                .unwrap_or_else(|| b"no-agent".to_vec());
+            let transformed = tokio::task::spawn_blocking(move || wasm_runtime.execute_plugin(&ua_bytes))
+                .await
+                .map_err(|_| AetherError::PluginFailure)?
+                .map_err(|e| AetherError::WasmRuntime(format!("{e:#}")))?;
 
-        match HeaderValue::from_bytes(&transformed) {
-            Ok(v) => { req.headers_mut().insert(PLUGIN_HEADER, v); }
-            Err(_) => tracing::warn!("Output del plugin non valido come header, ignorato"),
+            match HeaderValue::from_bytes(&transformed) {
+                Ok(v) => { req.headers_mut().insert(PLUGIN_HEADER, v); }
+                Err(_) => tracing::warn!("Output del plugin non valido come header, ignorato"),
+            }
         }
 
         // Routing verso il target (path e query preservati). Si accetta solo origin-form:
@@ -202,10 +206,13 @@ impl ProxyHandler {
 mod tests {
     use super::*;
     use crate::core::body::full;
+    use crate::core::capture::{Event, Exchange, Outcome};
     use crate::core::server::serve;
     use crate::wasm::runtime::tests::{runtime_from_wat, ECHO};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::sync::atomic::Ordering;
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc::Receiver;
 
     const CLIENT: &str = "10.1.2.3:5555";
 
@@ -249,7 +256,7 @@ mod tests {
 
     fn handler(name: &str, plugin: &str, target_url: String) -> ProxyHandler {
         let config = AppConfig { target_url, listen_addr: String::new() };
-        let mut handler = ProxyHandler::new(Arc::new(runtime_from_wat(name, plugin)), config).unwrap();
+        let mut handler = ProxyHandler::new(Some(Arc::new(runtime_from_wat(name, plugin))), config).unwrap();
         handler.upstream_timeout = Duration::from_millis(400);
         handler.body_idle_timeout = Duration::from_millis(400);
         handler
@@ -419,5 +426,193 @@ mod tests {
         let handler = Arc::new(handler("shutdown", ECHO, "http://127.0.0.1:1".into()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), serve(listener, handler, async {})).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn works_without_plugin() {
+        let upstream = spawn_upstream().await;
+        let config = AppConfig { target_url: format!("http://{upstream}"), listen_addr: String::new() };
+        let handler = ProxyHandler::new(None, config).unwrap();
+        let req = Request::get("/a").header("x-wasm-processed", "SPOOFED").body(full("")).unwrap();
+        let body = text(handler.forward(req, CLIENT.parse().unwrap()).await.unwrap()).await;
+        assert!(body.starts_with("GET /a HTTP/1.1"), "{body}");
+        assert!(!body.contains("x-wasm-processed"), "{body}");
+    }
+
+    // --- Cattura sul traffico reale ---
+
+    async fn spawn_proxy(handler: ProxyHandler) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, Arc::new(handler), std::future::pending()));
+        addr
+    }
+
+    /// Timeout lunghi: una disconnessione del client non si confonde con un timeout.
+    async fn captured(name: &str, target: SocketAddr) -> (SocketAddr, Receiver<Event>) {
+        let (capture, rx) = Capture::channel(64);
+        let mut handler = handler(name, ECHO, format!("http://{target}")).with_capture(capture);
+        handler.upstream_timeout = Duration::from_secs(30);
+        handler.body_idle_timeout = Duration::from_secs(30);
+        (spawn_proxy(handler).await, rx)
+    }
+
+    async fn finished(rx: &mut Receiver<Event>) -> Exchange {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Event::Finished(exchange) = rx.recv().await.unwrap() {
+                    return *exchange;
+                }
+            }
+        }).await.expect("lo scambio deve concludersi")
+    }
+
+    async fn connect_and_send(addr: SocketAddr, request: &str) -> TcpStream {
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        sock.write_all(request.as_bytes()).await.unwrap();
+        sock
+    }
+
+    async fn read_all(mut sock: TcpStream) -> String {
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut out)).await
+            .expect("il proxy deve chiudere la connessione");
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// Upstream che risponde sempre con gli stessi byte.
+    async fn spawn_fixed(reply: &'static str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.read(&mut [0u8; 4096]).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        addr
+    }
+
+    /// Upstream che rimanda il body così com'è, in streaming.
+    async fn spawn_echo() -> SocketAddr {
+        use hyper::{server::conn::http1, service::service_fn};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let echo = service_fn(|req: Request<hyper::body::Incoming>| async {
+                    Ok::<_, std::convert::Infallible>(Response::new(req.into_body()))
+                });
+                tokio::spawn(http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(sock), echo));
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn large_body_is_identical_with_capture() {
+        const SIZE: usize = 10 * 1024 * 1024;
+        let (addr, mut rx) = captured("large", spawn_echo().await).await;
+        let sent: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        let client: Client<HttpConnector, Body> = Client::builder(TokioExecutor::new()).build_http();
+        let req = Request::post(format!("http://{addr}/")).body(full(sent.clone())).unwrap();
+        let got = client.request(req).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+        assert!(got == sent, "il body deve arrivare identico");
+
+        let ex = finished(&mut rx).await;
+        assert_eq!((ex.request_body.total, ex.response_body.total), (SIZE as u64, SIZE as u64));
+        assert!(ex.request_body.truncated() && ex.response_body.truncated());
+        assert_eq!(ex.outcome, Outcome::Completed);
+    }
+
+    #[tokio::test]
+    async fn full_channel_never_blocks_traffic() {
+        let upstream = spawn_upstream().await;
+        let (capture, _rx) = Capture::channel(1);
+        let dropped = capture.dropped();
+        let addr = spawn_proxy(handler("full_channel", ECHO, format!("http://{upstream}")).with_capture(capture)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..20 {
+                let out = read_all(connect_and_send(addr, "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").await).await;
+                assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+            }
+            // 40 eventi, 1 posto nel canale.
+            while dropped.load(Ordering::Relaxed) < 39 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(dropped.load(Ordering::Relaxed), 39);
+    }
+
+    #[tokio::test]
+    async fn client_leaving_mid_response_is_interrupted() {
+        let (addr, mut rx) = captured("leave_mid", spawn_upstream().await).await;
+        let mut sock = connect_and_send(addr, "GET /stall HTTP/1.1\r\nHost: a\r\n\r\n").await;
+        let mut got = Vec::new();
+        while !got.ends_with(b"abc") {
+            assert_ne!(sock.read_buf(&mut got).await.unwrap(), 0);
+        }
+        drop(sock);
+        let ex = finished(&mut rx).await;
+        assert_eq!((ex.status, ex.outcome), (Some(StatusCode::OK), Outcome::Interrupted));
+        assert_eq!(ex.response_body.bytes, b"abc");
+    }
+
+    #[tokio::test]
+    async fn client_leaving_before_response_is_interrupted() {
+        let (addr, mut rx) = captured("leave_early", spawn_upstream().await).await;
+        let sock = connect_and_send(addr, "GET /silent HTTP/1.1\r\nHost: a\r\n\r\n").await;
+        assert!(matches!(rx.recv().await, Some(Event::Started(_))));
+        drop(sock);
+        let ex = finished(&mut rx).await;
+        assert_eq!((ex.status, ex.outcome), (None, Outcome::Interrupted));
+    }
+
+    #[tokio::test]
+    async fn client_leaving_mid_upload_is_interrupted() {
+        let (addr, mut rx) = captured("leave_upload", spawn_upstream().await).await;
+        let sock = connect_and_send(addr, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n0123456789").await;
+        assert!(matches!(rx.recv().await, Some(Event::Started(_))));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(sock);
+        assert_eq!(finished(&mut rx).await.outcome, Outcome::Interrupted);
+    }
+
+    #[tokio::test]
+    async fn bodyless_and_trailer_responses_are_completed() {
+        let cases = [
+            ("head", "HEAD", "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n", 200),
+            ("not_modified", "GET", "HTTP/1.1 304 Not Modified\r\n\r\n", 304),
+            // Dopo i trailer hyper non interroga più il body: `None` non arriva mai.
+            ("trailers", "GET", "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nx-sum: 1\r\n\r\n", 200),
+        ];
+        for (name, method, reply, status) in cases {
+            let (addr, mut rx) = captured(name, spawn_fixed(reply).await).await;
+            read_all(connect_and_send(addr, &format!("{method} / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")).await).await;
+            let ex = finished(&mut rx).await;
+            assert_eq!((ex.status.unwrap().as_u16(), ex.outcome), (status, Outcome::Completed), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_errors_are_recorded() {
+        let (addr, mut rx) = captured("backend_down", "127.0.0.1:1".parse().unwrap()).await;
+        let out = read_all(connect_and_send(addr, "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").await).await;
+        assert!(out.ends_with("\r\n\r\nBad Gateway"), "al client nessun dettaglio interno: {out}");
+        let ex = finished(&mut rx).await;
+        assert_eq!(ex.status, Some(StatusCode::BAD_GATEWAY));
+        let Outcome::Failed(reason) = ex.outcome else { panic!("esito inatteso") };
+        assert!(reason.contains("tcp connect error"), "deve dire la causa, non solo 'Network error': {reason}");
+    }
+
+    #[tokio::test]
+    async fn stalled_backend_is_failed() {
+        let upstream = spawn_upstream().await;
+        let (capture, mut rx) = Capture::channel(64);
+        let addr = spawn_proxy(handler("stall_capture", ECHO, format!("http://{upstream}")).with_capture(capture)).await;
+        read_all(connect_and_send(addr, "GET /stall HTTP/1.1\r\nHost: a\r\n\r\n").await).await;
+        let ex = finished(&mut rx).await;
+        assert!(matches!(ex.outcome, Outcome::Failed(_)));
+        assert_eq!(ex.response_body.bytes, b"abc");
     }
 }

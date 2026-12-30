@@ -31,13 +31,13 @@ impl WasmRuntime {
     }
 
     pub fn execute_plugin(&self, input: &[u8]) -> Result<Vec<u8>> {
-        // 1. Creiamo lo Store: l'ambiente isolato per questa esecuzione
+        // Creiamo lo Store: l'ambiente isolato per questa esecuzione
         let mut store = Store::new(&self.engine, ());
         store.set_fuel(FUEL_PER_CALL)?;
         let instance = self.instance_pre.instantiate(&mut store)
             .context("Failed to spawn instance from instance_pre")?;
 
-        // 2. Recuperiamo la memoria e le funzioni esportate dal plugin (ABI)
+        // Recuperiamo la memoria e le funzioni esportate dal plugin (ABI)
         let memory = instance
             .get_memory(&mut store, "memory")
             .context("Il plugin non esporta la memoria 'memory'")?;
@@ -46,20 +46,18 @@ impl WasmRuntime {
         let filter_fn = instance.get_typed_func::<(u32, u32), u32>(&mut store, "filter")?;
         let dealloc_fn = instance.get_typed_func::<(u32, u32), ()>(&mut store, "dealloc")?;
 
-        // 3. Allocazione nel Guest
+        // Allocazione nel Guest
         let len = u32::try_from(input.len()).context("Input troppo grande per il plugin")?;
         let ptr = alloc_fn.call(&mut store, len)
             .context("Fallita l'allocazione di memoria nel modulo Wasm")?;
 
-        // 4. Scrittura, esecuzione (trasformazione in-place) e lettura del risultato
+        // Scrittura, esecuzione (trasformazione in-place) e lettura del risultato
         memory.write(&mut store, ptr as usize, input)
             .context("Fallita la scrittura nella memoria Wasm")?;
 
         let new_len = filter_fn.call(&mut store, (ptr, len))
             .context("Errore durante l'esecuzione della funzione filter nel Wasm")?;
 
-        // L'ABI è in-place: il risultato non può superare il buffer allocato.
-        // Senza questo controllo un plugin potrebbe far allocare all'host fino a 4 GiB.
         if new_len > len {
             bail!("Il plugin ha restituito una lunghezza ({new_len}) maggiore dell'input ({len})");
         }
@@ -70,8 +68,6 @@ impl WasmRuntime {
             .context("Il risultato del plugin è fuori dalla memoria Wasm")?
             .to_vec();
 
-        // Lo Store viene distrutto a fine funzione (insieme a tutta la memoria guest):
-        // dealloc è solo cortesia verso il plugin, un suo errore non è rilevante.
         let _ = dealloc_fn.call(&mut store, (ptr, len));
 
         Ok(result)
@@ -82,7 +78,7 @@ impl WasmRuntime {
 pub(crate) mod tests {
     use super::*;
 
-    /// Scrive un modulo WAT su file temporaneo e lo carica.
+    // Scrive un modulo WAT su file temporaneo e lo carica.
     pub(crate) fn runtime_from_wat(name: &str, filter_body: &str) -> WasmRuntime {
         let wat = format!(
             r#"(module

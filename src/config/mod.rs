@@ -17,7 +17,7 @@ impl AppConfig {
     }
 
     /// Un target_url errato deve fermare l'avvio, non produrre 502 a ogni richiesta.
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let uri: hyper::Uri = self.target_url.parse()?;
         if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
             bail!("target_url deve essere un URL http(s) assoluto, trovato: {}", self.target_url);

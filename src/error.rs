@@ -1,4 +1,5 @@
 use hyper::StatusCode;
+use std::error::Error as StdError;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -9,7 +10,7 @@ pub enum AetherError {
     #[error("Plugin execution failed")]
     PluginFailure,
 
-    #[error("Network error: {0}")]
+    #[error("Network error")]
     Network(#[from] hyper_util::client::legacy::Error),
 
     #[error("Request timeout")]
@@ -21,6 +22,14 @@ pub enum AetherError {
     /// Richiesta che il proxy rifiuta di inoltrare.
     #[error("Request rejected ({0}): {1}")]
     Rejected(StatusCode, &'static str),
+}
+
+/// Messaggio completo delle cause: quello di hyper da solo dice "client error (Connect)".
+pub(crate) fn describe(error: &(dyn StdError + 'static)) -> String {
+    std::iter::successors(Some(error), |&e| e.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
 }
 
 impl AetherError {
